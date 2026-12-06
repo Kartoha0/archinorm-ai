@@ -2,7 +2,9 @@
 base = "light"
 primaryColor = "#0E867B"
 backgroundColor = "#F6F8FB"
-secondaryBackgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F7FB"
+borderColor = "#7E8FA2"
+showWidgetBorder = true
 textColor = "#14283E"
 font = "sans serif"
 
