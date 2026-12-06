@@ -11,7 +11,7 @@ import re
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "2.0"
 EPS = 1e-8
 
 
@@ -43,7 +43,11 @@ class Project:
     insolation_hours: float = 2.0
     complex_plan: bool = True
     section_length: float = 65.0
-    tutorial_criteria: bool = True
+    tutorial_criteria: bool = False
+    floors: int | None = None
+    evacuation_height: float | None = None
+    through_passage_width: float | None = None
+    through_passage_height: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -68,8 +72,13 @@ class Check:
 
 def validate(p: Project) -> list[str]:
     errors = []
-    if not p.name.strip() or len(p.name) > 160:
+    if not isinstance(p.name, str) or not p.name.strip() or len(p.name) > 160:
         errors.append("Название проекта должно содержать от 1 до 160 символов.")
+    if not isinstance(p.city, str) or not p.city.strip() or len(p.city) > 100:
+        errors.append("Название города должно содержать от 1 до 100 символов.")
+    for key in ("accessible_apartments", "complex_plan", "tutorial_criteria"):
+        if not isinstance(getattr(p, key), bool):
+            errors.append(f"Поле {key}: требуется логическое значение.")
     nonnegative = ("footprint", "floor_area", "green_area", "parking_spaces",
                    "floor_apartments_area", "corridor_length", "dead_end", "insolation_hours")
     positive = ("site_area", "building_height", "clear_height", "floor_height",
@@ -105,6 +114,12 @@ def validate(p: Project) -> list[str]:
         errors.append("Продолжительность инсоляции не может превышать 24 часа в сутки.")
     if p.corridor_type not in ("Секционный", "Коридорный"):
         errors.append("Неизвестный тип жилого здания.")
+    if p.floors is not None and (isinstance(p.floors, bool) or not isinstance(p.floors, int) or not 1 <= p.floors <= 100):
+        errors.append("Этажность: целое число от 1 до 100 либо значение не задано.")
+    for key in ("evacuation_height", "through_passage_width", "through_passage_height"):
+        value = getattr(p, key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0 or value > 100):
+            errors.append(f"Поле {key}: положительный размер в метрах не более 100 либо значение не задано.")
     return errors
 
 
@@ -121,17 +136,12 @@ def load_knowledge() -> list[dict[str, Any]]:
 
 
 def retrieve(query: str, cards: list[dict] | None = None, limit: int = 4) -> list[dict]:
-    """Small transparent lexical retriever, not a vector index or full-code corpus."""
-    cards = load_knowledge() if cards is None else cards
-    tokens = set(re.findall(r"[а-яёa-z0-9]{3,}", query.lower()))
-    scored = []
-    for card in cards:
-        haystack = " ".join(str(card.get(k, "")) for k in ("title", "text", "tags")).lower()
-        score = sum(token in haystack for token in tokens)
-        if score:
-            scored.append((score, card))
-    scored.sort(key=lambda item: (-item[0], item[1]["id"]))
-    return [card for _, card in scored[:limit]]
+    """Catalogue FTS5 retrieval or transparent lexical ranking of supplied cards."""
+    from knowledge import rank_cards, search_knowledge
+    if cards is None or cards == load_knowledge():
+        indexed = search_knowledge(query, limit=limit)
+        return indexed if indexed else rank_cards(query, load_knowledge(), limit)
+    return rank_cards(query, cards, limit)
 
 
 def _verified(card_id: str, cards: list[dict]) -> bool:
@@ -170,16 +180,53 @@ def architecture_checks(p: Project, cards: list[dict] | None = None) -> list[Che
             f"Тип здания: {p.corridor_type.lower()}; длина коридора {p.corridor_length:g} м. Учитывается только ширина в свету; эвакуационная схема требует отдельной проверки.", "residential_corridors"))
     else:
         checks.append(Check("corridor", "Ширина общего коридора", f"{p.corridor_width:g} м", "Нужен подтверждённый пункт", "—", "review", "Требует уточнения", "Нет применимого подтверждённого правила для выбранного объекта."))
+
+    stairs_applicable = in_scope and (p.corridor_type == "Коридорный" or (p.floors is not None and p.floors >= 2))
+    if stairs_applicable and _verified("residential_stairs", cards):
+        checks.append(_check("stair", "Ширина лестничного марша", p.stair_width,
+            1.05 if p.corridor_type == "Секционный" else 1.2, "м", True,
+            "Проверяется только марш к жилым этажам и ширина между ограждениями. Уклон, площадки, число ступеней и схема эвакуации требуют отдельной проверки.", "residential_stairs"))
+    else:
+        checks.append(Check("stair", "Ширина лестничного марша", f"{p.stair_width:g} м", "По типу лестницы и этажности", "—", "review", "Требует уточнения",
+            "Укажите этажность секционного дома и убедитесь, что это марш к жилым этажам. При высоте здания более 75 м встроенное правило не применяется.", "residential_stairs" if _verified("residential_stairs", cards) else None))
+
+    optional_dimensions = (
+        ("evacuation_height", "Высота пути эвакуации", p.evacuation_height, 2.0, "residential_egress_height",
+         "Свободная высота измеряется с учётом спринклеров и оборудования; это не высота жилого помещения.",
+         "Введите свободную высоту пути эвакуации с учётом оборудования."),
+        ("through_width", "Ширина сквозного проезда", p.through_passage_width, 3.5, "residential_passage",
+         "Проверен только габарит сквозного проезда в здании, а не наружного пожарного проезда. Необходимость и расположение проездов проверяются отдельно.",
+         "Если в проекте есть сквозной проезд в здании, введите его ширину. Наличие и необходимость проезда требуют проверки по плану."),
+        ("through_height", "Высота сквозного проезда", p.through_passage_height, 4.25, "residential_passage",
+         "Проверен свободный габарит по высоте сквозного проезда в здании. Положение и доступ техники требуют проверки по плану.",
+         "Если предусмотрен сквозной проезд в здании, введите его свободную высоту."),
+    )
+    for check_id, label, value, minimum, source, note, missing in optional_dimensions:
+        if in_scope and value is not None and _verified(source, cards):
+            checks.append(_check(check_id, label, value, minimum, "м", True, note, source))
+        else:
+            explanation = missing if value is None else "Нет применимого подтверждённого правила: проверьте область применения и источник."
+            checks.append(Check(check_id, label, "Не задано" if value is None else f"{value:g} м",
+                "По условиям применения", "—", "review", "Требует уточнения", explanation,
+                source if _verified(source, cards) else None))
+
     if p.tutorial_criteria:
         checks.extend([
             _check("clear_height", "Высота помещения в чистоте", p.clear_height, 2.7, "м", True,
                    "Учебная цель 2,7 м из задания, не подтверждённый универсальный минимум СП. Высота этажа и высота помещения — разные величины.", educational=True),
-            _check("stair", "Ширина лестничного марша", p.stair_width, 1.2, "м", True,
-                   "Учебный целевой размер 1,2 м выбран для примера. Реальное требование зависит от назначения, эвакуационного расчёта и применимого документа.", educational=True),
             _check("dead_end", "Длина тупикового коридора", p.dead_end, 25, "м", False,
                    "25 м — учебный ориентир из задания. Номер пункта и применимость не подтверждены.", educational=True),
             _check("fire_drive", "Ширина пожарного проезда", p.fire_drive, 3.5, "м", True,
                    "3,5 м — учебный ориентир из задания. Полная пожарная проверка требует актуального документа, высоты здания, схемы проезда и доступа техники.", educational=True),
+        ])
+    else:
+        checks.extend([
+            Check("clear_height", "Высота жилого помещения", f"{p.clear_height:g} м", "По классу жилья и условиям", "—", "review", "Требует уточнения",
+                "Нужны класс жилья, назначение помещения и применимые примечания. Универсальный минимум 2,7 м не используется.", "residential_height_classes"),
+            Check("dead_end", "Длина тупикового коридора", f"{p.dead_end:g} м", "По пожарным условиям", "—", "review", "Требует уточнения",
+                "Нужны класс функциональной пожарной опасности, огнестойкость и схема путей эвакуации; один общий лимит 25 м не применяется.", "fire_reference"),
+            Check("fire_drive", "Наружный пожарный проезд", f"{p.fire_drive:g} м", "По схеме пожарного доступа", "—", "review", "Требует уточнения",
+                "Этот размер нельзя оценивать по пункту о сквозном проезде в здании. Нужны высота здания, расположение проезда и условия доступа техники.", "fire_reference"),
         ])
     checks.append(Check("seismic", "Сейсмичность площадки", "Не определена" if p.seismicity == 0 else f"{p.seismicity} баллов", "По изысканиям и картам", "—", "review", "Требует уточнения",
         f"Город {p.city} не задаёт балльность автоматически. Значение введено пользователем; нужны координаты, грунты и материалы микрозонирования. Отсек {p.section_length:g} м и сложная форма не оцениваются универсальным лимитом 60 м.", "seismic_scope" if p.city == "Алматы" else None))
@@ -233,12 +280,13 @@ def checklist(p: Project, checks: list[Check], numbers: dict) -> list[dict[str, 
 
 
 def build_report(p: Project, checks: list[Check], numbers: dict, steps: list[dict], ai_result: dict | None = None) -> dict:
+    from knowledge import knowledge_stats
     return {"app": "ArchiNorm AI", "schema_version": SCHEMA_VERSION,
             "input_fingerprint": fingerprint(p), "project": p.to_dict(),
             "scope": "Учебная предварительная проверка отдельных параметров. Не заключение о безопасности или соответствии всего проекта.",
             "checks": [c.to_dict() for c in checks], "tep": numbers, "checklist": steps,
             "ai": ai_result or {"mode": "rules", "text": "ИИ не вызывался"},
-            "sources": load_knowledge()}
+            "sources": load_knowledge(), "knowledge": knowledge_stats()}
 
 
 def report_text(report: dict) -> str:
@@ -249,7 +297,8 @@ def report_text(report: dict) -> str:
         if c["source_id"]:
             card = next((s for s in report["sources"] if s["id"] == c["source_id"]), None)
             if card:
-                lines.append(f"  Источник: {card['title']} — {card.get('url', '')}")
+                page = f"#page={card['pdf_page']}" if card.get("pdf_page") else ""
+                lines.append(f"  Источник: {card['title']}; {card.get('clause', '')}; {card.get('page', '')} — {card.get('url', '')}{page}")
     t = report["tep"]
     lines += ["", "ТЭП", t["basis"], f"Озеленение: {t['green_percent']:g}%; цель {p['green_target']:g}%; разница {t['green_deviation']:+g} м².", f"Парковки: {p['parking_spaces']}; требуется по коэффициенту: {t['parking_required'] if t['parking_required'] is not None else 'не определено'}.", "", "ЧЕК-ЛИСТ"]
     lines += [f"{i}. {s['title']}: {s['action']}" for i, s in enumerate(report["checklist"], 1)]

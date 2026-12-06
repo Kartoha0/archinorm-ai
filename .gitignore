@@ -7,3 +7,7 @@ __pycache__/
 venv/
 .DS_Store
 exports/
+data/
+*.sqlite3
+*.sqlite3-*
+.pytest_cache/
