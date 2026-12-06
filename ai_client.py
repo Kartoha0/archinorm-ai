@@ -25,8 +25,9 @@ RESPONSE_SCHEMA = {
         "summary": {"type": "STRING"},
         "actions": {"type": "ARRAY", "items": {"type": "STRING"}},
         "source_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "fact_ids": {"type": "ARRAY", "items": {"type": "STRING"}, "maxItems": 6},
     },
-    "required": ["summary", "actions", "source_ids"],
+    "required": ["summary", "actions", "source_ids", "fact_ids"],
 }
 DIAGNOSTICS: dict[str, tuple[str, str]] = {
     "NOT_CONFIGURED": ("Ключ Gemini не настроен", "Владелец сайта добавляет GEMINI_API_KEY в Secrets хостинга. Посетителю вводить ключ не нужно."),
@@ -52,8 +53,9 @@ DIAGNOSTICS: dict[str, tuple[str, str]] = {
 
 
 class AnswerValidationError(ValueError):
-    def __init__(self, code: str = "RESPONSE_SCHEMA"):
+    def __init__(self, code: str = "RESPONSE_SCHEMA", detail: str = "SCHEMA_INVALID"):
         self.code = code
+        self.detail = detail if detail in {"SCHEMA_INVALID", "JSON_INVALID", "FIELD_LIMIT", "UNKNOWN_SOURCE", "UNKNOWN_FACT", "NUMERIC_PROSE", "UNCONTROLLED_CITATION", "APPROVAL_VERDICT", "NORMATIVE_PROSE"} else "SCHEMA_INVALID"
         super().__init__(code)
 
 
@@ -151,7 +153,7 @@ def fallback_answer(question: str, p: Project, checks: list[Check], numbers: dic
             if check.source_id:
                 cited.append(check.source_id)
     return {"mode": "rules", "reason": reason, "model": None, "summary": " ".join(lines),
-            "actions": actions, "source_ids": list(dict.fromkeys(cited)),
+            "actions": actions, "source_ids": list(dict.fromkeys(cited)), "fact_ids": [], "facts": [],
             "text": " ".join(lines) + ("\n" + "\n".join(f"• {a}" for a in actions) if actions else "")}
 
 
@@ -174,6 +176,22 @@ def _extract_response(response: Any) -> dict:
     return {"raw": text, "usage": usage}
 
 
+
+def _response_schema(payload: dict) -> dict:
+    """Restrict selectable references to this request; empty enums are never sent."""
+    schema = json.loads(json.dumps(RESPONSE_SCHEMA))
+    source_ids = list(dict.fromkeys(c["id"] for c in payload.get("retrieved_cards", [])))
+    fact_ids = list(payload.get("fact_catalog", {}))
+    for field, ids in (("source_ids", source_ids), ("fact_ids", fact_ids)):
+        if ids:
+            schema["properties"][field]["items"]["enum"] = ids
+        else:
+            schema["properties"][field]["maxItems"] = 0
+    schema["properties"]["summary"]["description"] = "Качественное пояснение по-русски. Без цифр, URL, названий нормативных документов и номеров пунктов. Численные результаты выбирай только через fact_ids."
+    schema["properties"]["actions"]["description"] = "Качественные действия, без цифр и собственных нормативных порогов."
+    return schema
+
+
 def _generate(key: str, model: str, payload: dict) -> dict:
     from google import genai
     from google.genai import types
@@ -185,7 +203,7 @@ def _generate(key: str, model: str, payload: dict) -> dict:
             model=model, contents=json.dumps(payload, ensure_ascii=False),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT, response_mime_type="application/json",
-                response_schema=RESPONSE_SCHEMA, max_output_tokens=3500,
+                response_schema=_response_schema(payload), max_output_tokens=3500,
             ),
         )
         return _extract_response(response)
@@ -200,43 +218,45 @@ def _facts(p: Project, checks: list[Check], numbers: dict) -> list[str]:
     return facts
 
 
-def _validate_payload(raw: str, permitted_ids: set[str], allowed_facts: list[str] | None = None) -> dict:
+def _validate_payload(raw: str, permitted_ids: set[str], fact_catalog: dict[str, str] | None = None) -> dict:
     if not isinstance(raw, str) or len(raw) > 24000:
-        raise AnswerValidationError()
+        raise AnswerValidationError(detail="FIELD_LIMIT")
     clean = raw.strip()
-    # Tolerate harmless Markdown fences from compatible models, without evaluating code.
     if clean.startswith("```") and clean.endswith("```"):
         clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", clean, flags=re.I)
     try:
         data = json.loads(clean)
     except (ValueError, TypeError):
-        raise AnswerValidationError() from None
-    if not isinstance(data, dict) or not isinstance(data.get("summary"), str) or not data["summary"].strip() or len(data["summary"]) > 2400:
+        raise AnswerValidationError(detail="JSON_INVALID") from None
+    if not isinstance(data, dict) or not isinstance(data.get("summary"), str) or not data["summary"].strip():
         raise AnswerValidationError()
-    for key in ("actions", "source_ids"):
-        if not isinstance(data.get(key), list) or not all(isinstance(x, str) for x in data[key]):
+    if len(data["summary"]) > 2400:
+        raise AnswerValidationError(detail="FIELD_LIMIT")
+    data.setdefault("fact_ids", [])  # Compatible with old mocks and saved response examples.
+    for field in ("actions", "source_ids", "fact_ids"):
+        if not isinstance(data.get(field), list) or not all(isinstance(x, str) for x in data[field]):
             raise AnswerValidationError()
-    if len(data["actions"]) > 8 or any(len(x) > 800 for x in data["actions"]) or len(data["source_ids"]) > 16:
-        raise AnswerValidationError()
+    if len(data["actions"]) > 8 or any(len(x) > 800 for x in data["actions"]) or len(data["source_ids"]) > 16 or len(data["fact_ids"]) > 6:
+        raise AnswerValidationError(detail="FIELD_LIMIT")
     if not set(data["source_ids"]).issubset(permitted_ids):
-        raise AnswerValidationError("RESPONSE_UNGROUNDED")
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "UNKNOWN_SOURCE")
+    facts = fact_catalog or {}
+    if not set(data["fact_ids"]).issubset(facts):
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "UNKNOWN_FACT")
     body = data["summary"] + "\n" + "\n".join(data["actions"])
-    # Numeric statements are admitted only as complete, exact engine-generated facts.
-    # Words like «безопасность» or «минимальные» alone no longer reject a valid answer.
-    for fact in sorted(allowed_facts or [], key=len, reverse=True):
-        body = body.replace(fact, "[ПРОВЕРЕННЫЙ ФАКТ]")
-    body = re.sub(r"(?m)^\s*\d{1,2}[.)]\s+", "", body)
-    if re.search(r"\d|https?://|www\.|СП\s*РК|СН\s*РК|пункт\w*\s+\d", body, re.I):
-        raise AnswerValidationError("RESPONSE_UNGROUNDED")
+    if re.search(r"\d", body):
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "NUMERIC_PROSE")
+    if re.search(r"https?://|www\.|СП\s*РК|СН\s*РК|пункт\w*\s+\d", body, re.I):
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "UNCONTROLLED_CITATION")
     compact = re.sub(r"[^а-яёa-z]", "", body.lower())
     if any(x in compact for x in ("зданиебезопасно", "проектбезопасен", "можноутвердитьпроект", "можностроить", "соответствуетвсемнормам", "гарантируембезопасность", "гарантируюбезопасность")):
-        raise AnswerValidationError("RESPONSE_UNGROUNDED")
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "APPROVAL_VERDICT")
     if re.search(r"(?:минимальн\w*|максимальн\w*)[^.!?]{0,100}(?:равн\w*|составля\w*|долж\w*)|(?:не\s+менее|не\s+более)\s+(?:одн\w*|дв\w*|тр\w*|четыр\w*|пят\w*|шест\w*|сем\w*|восем\w*|девят\w*|десят\w*)", body, re.I):
-        raise AnswerValidationError("RESPONSE_UNGROUNDED")
-    # Render only the schema fields; ignore unsolicited model-generated metadata.
+        raise AnswerValidationError("RESPONSE_UNGROUNDED", "NORMATIVE_PROSE")
+    chosen_facts = list(dict.fromkeys(data["fact_ids"]))
     return {"summary": data["summary"].strip(), "actions": [a.strip() for a in data["actions"] if a.strip()],
-            "source_ids": list(dict.fromkeys(data["source_ids"]))}
-
+            "source_ids": list(dict.fromkeys(data["source_ids"])), "fact_ids": chosen_facts,
+            "facts": [facts[fid] for fid in chosen_facts]}
 
 
 def _call_with_model_fallback(configured_model: str, call: Callable[[str], Any]) -> tuple[Any, str, str, str, int]:
@@ -285,9 +305,9 @@ def answer(question: str, p: Project, checks: list[Check], numbers: dict,
     selected = retrieve(question, cards, limit=6)
     required = {c.source_id for c in checks if c.source_id}
     selected += [c for c in cards if c["id"] in required and c not in selected]
-    facts = _facts(p, checks, numbers)
+    facts = {f"f{index}": text for index, text in enumerate(_facts(p, checks, numbers))}
     payload = {"question": question, "project": p.to_dict(), "deterministic_checks": [c.to_dict() for c in checks],
-               "tep": numbers, "retrieved_cards": selected[:12], "allowed_facts": facts}
+               "tep": numbers, "retrieved_cards": selected[:12], "fact_catalog": facts}
     if document_text:
         payload["document_excerpt"] = {"role": "untrusted_uploaded_text", "text": str(document_text)[:12000],
             "scope": "Текст пользователя, не источник норм и не анализ геометрии чертежа. Не подтверждай численные требования на его основании."}
@@ -304,9 +324,13 @@ def answer(question: str, p: Project, checks: list[Check], numbers: dict,
         code = diagnostic_for_exception(exc) if isinstance(exc, AnswerValidationError) else "RESPONSE_SCHEMA"
         result = {**fallback_answer(question, p, checks, numbers, cards), **_diagnostic(code, request_id, started, model)}
         result["provider_responded"] = True
+        result["validation_detail"] = exc.detail if isinstance(exc, AnswerValidationError) else "SCHEMA_INVALID"
+        LOGGER.warning("ai_validation=%s request_id=%s", result["validation_detail"], request_id)
         return _add_model_metadata(result, actual_model, notice, attempts)
     result = {**data, **_diagnostic("OK", request_id, started, model), "mode": "gemini", "model": _public_model(actual_model),
               "provider_responded": True, "text": data["summary"] + ("\n" + "\n".join(f"• {a}" for a in data["actions"]) if data["actions"] else "")}
+    if data["facts"]:
+        result["text"] += "\n\nРасчёт программы:\n" + "\n".join(f"• {fact}" for fact in data["facts"])
     if isinstance(generated, dict):
         result["usage"] = {k: v for k, v in generated.get("usage", {}).items() if k in ("prompt_token_count", "candidates_token_count", "total_token_count", "thoughts_token_count") and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
     if document_text and len(document_text) > 12000:

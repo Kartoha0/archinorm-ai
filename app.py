@@ -98,7 +98,7 @@ def display_model(value):
 
 
 def remember_model(result):
-    if result.get("ok") or result.get("mode") == "gemini":
+    if result.get("ok") or result.get("mode") == "gemini" or result.get("provider_responded") is True:
         if result.get("model"):
             st.session_state.active_model = result["model"]
     if result.get("migration_notice"):
@@ -170,7 +170,7 @@ def send_question(question, document_text=""):
     remember_model(response)
     st.session_state.last_diagnostics = {"ok": response["mode"] == "gemini", "diagnostic_code": response.get("diagnostic_code", ""),
                                          "message": response.get("reason", ""), "hint": response.get("hint", ""), "model": response.get("model") or display_model(model),
-                                         "request_id": response.get("request_id", "")}
+                                         "request_id": response.get("request_id", ""), "validation_detail": response.get("validation_detail", "")}
     st.session_state.pop("pdf_bytes", None)
     return response
 
@@ -181,6 +181,10 @@ def show_answer(response):
     else:
         st.info(f"Справка по встроенной базе. {response.get('reason', 'Модель не вызывалась')}.")
     st.write(response.get("summary", ""))
+    if response.get("facts"):
+        st.markdown("**Расчёт программы**")
+        for fact in response["facts"]:
+            st.write(fact)
     for action in response.get("actions", []):
         st.markdown(f"- {action}")
     if response.get("source_ids"):
@@ -188,7 +192,8 @@ def show_answer(response):
             for sid in response["source_ids"]:
                 show_source(sid)
     for warning in response.get("warnings", []):
-        st.caption(warning)
+        if warning != st.session_state.get("model_notice"):
+            st.caption(warning)
     if response.get("hint") and response.get("mode") != "gemini":
         st.caption(response["hint"])
 
@@ -422,12 +427,14 @@ elif page == "ИИ-помощник":
             (st.success if diagnostics.get("ok") else st.warning)(diagnostics.get("message", diagnostics.get("diagnostic_code", "")))
             if diagnostics.get("hint"): st.write(diagnostics["hint"])
             st.caption(f"Код: {diagnostics.get('diagnostic_code', '—')} · Запрос: {diagnostics.get('request_id', '—')}")
+            if diagnostics.get("validation_detail"):
+                st.caption(f"Проверка ответа: {diagnostics['validation_detail']}")
         elif not key:
             st.info("В этой установке API-ключ пока не настроен. Расчёты и справка по базе доступны.")
         st.caption("Для владельца сайта: Streamlit Cloud → Manage app → Settings → Secrets. Задайте GEMINI_API_KEY и GEMINI_MODEL, сохраните и повторите проверку.")
         st.caption("Ключ хранится только в Secrets. Не публикуйте его в репозитории и не включайте в скриншоты.")
-    if st.session_state.get("model_notice"):
-        st.info(st.session_state.model_notice)
+        if st.session_state.get("model_notice"):
+            st.info(st.session_state.model_notice)
     st.caption("При запросе к Gemini параметры проекта и вопрос передаются Google. Условия обработки зависят от тарифа API. Загруженный документ передаётся только после отдельного выбора ниже.")
     quick = st.selectbox("Начать с вопроса", ["Что исправить в проекте в первую очередь?", "Что означает ТЭП и как считать озеленение?", "Почему требуется уточнить сейсмичность?", "Какая ширина коридора нужна в моём проекте?", "Как рассчитывается число машино-мест?"])
     if st.button("Разобрать выбранный вопрос", type="primary"):

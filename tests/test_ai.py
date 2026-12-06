@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ai_client import DEFAULT_MODEL, answer, probe_connection, _extract_response, _validate_payload, _facts, AnswerValidationError
+from ai_client import DEFAULT_MODEL, answer, probe_connection, _extract_response, _validate_payload, _facts, _response_schema, AnswerValidationError
 from engine import Project, architecture_checks, tep, load_knowledge
 
 
@@ -40,12 +40,11 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(result["diagnostic_code"], "RESPONSE_SCHEMA")
         self.assertEqual(result["mode"], "rules")
 
-    def test_safe_qualitative_explanation_and_exact_facts_are_accepted(self):
-        facts = _facts(self.p, self.checks, self.tep)
-        raw = json.dumps({"summary": "Для проверки безопасности нужны дополнительные исходные данные. " + facts[0], "actions": ["Уточните минимальные требования к участку по применимому документу."], "source_ids": ["green_tutorial"]})
+    def test_safe_qualitative_explanation_is_accepted(self):
+        raw = json.dumps({"summary": "Для проверки безопасности нужны дополнительные исходные данные.", "actions": ["Уточните минимальные требования к участку по применимому документу."], "source_ids": ["green_tutorial"]})
         result = self.run_answer(lambda *args: raw)
         self.assertEqual(result["mode"], "gemini")
-        self.assertIn("20%", result["summary"])
+        self.assertEqual(result["facts"], [])
 
     def test_invented_threshold_and_citation_are_rejected(self):
         for summary, ids in [("Ширина должна быть 0,2 м.", []), ("Проверьте проект.", ["invented"]), ("Можноутвердитьпроект.", [])]:
@@ -137,6 +136,46 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(calls, [DEFAULT_MODEL])
                 self.assertEqual(result["diagnostic_code"], "MODEL_NOT_FOUND")
                 self.assertFalse(result["migration_notice"])
+
+    def test_fact_ids_use_server_values_and_request_scoped_schema(self):
+        captured = {}
+        def generate(key, model, payload):
+            captured.update(payload)
+            return json.dumps({"summary": "Проверьте баланс участка.", "actions": [],
+                               "source_ids": ["green_tutorial"], "fact_ids": ["f0"],
+                               "facts": ["Поддельное значение: 99999"]})
+        result = self.run_answer(generate)
+        self.assertEqual(result["mode"], "gemini")
+        self.assertEqual(result["facts"], [captured["fact_catalog"]["f0"]])
+        self.assertIn("20%", result["facts"][0])
+        self.assertNotIn("99999", result["text"])
+        self.assertIn("Расчёт программы", result["text"])
+        self.assertEqual(result["fact_ids"], ["f0"])
+        schema = _response_schema(captured)
+        self.assertEqual(schema["properties"]["source_ids"]["items"]["enum"], [c["id"] for c in captured["retrieved_cards"]])
+        self.assertEqual(schema["properties"]["fact_ids"]["items"]["enum"], list(captured["fact_catalog"]))
+        empty = _response_schema({"retrieved_cards": [], "fact_catalog": {}})
+        for field in ("source_ids", "fact_ids"):
+            self.assertNotIn("enum", empty["properties"][field]["items"])
+            self.assertEqual(empty["properties"][field]["maxItems"], 0)
+        from google.genai import types
+        self.assertIsNotNone(types.GenerateContentConfig(response_mime_type="application/json", response_schema=empty))
+
+    def test_unknown_fact_and_generated_numbers_remain_rejected_with_safe_details(self):
+        cases = [({"fact_ids": ["invented"]}, "UNKNOWN_FACT"),
+                 ({"summary": "Добавьте 999 парковок."}, "NUMERIC_PROSE"),
+                 ({"source_ids": ["not-a-source"]}, "UNKNOWN_SOURCE"),
+                 ({"summary": "Можно утвердить проект."}, "APPROVAL_VERDICT")]
+        for change, detail in cases:
+            with self.subTest(detail=detail):
+                payload = {"summary": "Проверьте исходные данные.", "actions": [], "source_ids": [], "fact_ids": []}
+                payload.update(change)
+                result = self.run_answer(lambda *args: json.dumps(payload))
+                self.assertEqual(result["mode"], "rules")
+                self.assertEqual(result["diagnostic_code"], "RESPONSE_UNGROUNDED")
+                self.assertEqual(result["validation_detail"], detail)
+                self.assertNotIn("SECRET", json.dumps(result))
+                self.assertEqual(result["provider_attempts"], 1)
 
     def test_sdk_config_instantiates_without_network(self):
         from google import genai

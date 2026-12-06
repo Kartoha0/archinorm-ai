@@ -148,7 +148,15 @@ def report_pdf(report: dict) -> bytes:
         story.append(p(f"Модель: {ai['model']}", small))
     if ai.get("diagnostic_code"):
         story.append(p(f"Диагностика: {ai['diagnostic_code']}", small))
-    story.append(p(ai.get("text", ai.get("summary", "ИИ не вызывался."))))
+    if ai.get("facts"):
+        story.append(p(ai.get("summary", "")))
+        for action in ai.get("actions", []):
+            story.append(p("• " + action))
+        story.append(p("Расчёт программы", sub))
+        for fact in ai["facts"]:
+            story.append(p(fact))
+    else:
+        story.append(p(ai.get("text", ai.get("summary", "ИИ не вызывался."))))
     story += [p("Источники и область применения", heading)]
     source_ids = {c.get("source_id") for c in checks if c.get("source_id")} | set(ai.get("source_ids", []))
     cited = [source for sid, source in sources.items() if sid in source_ids]
