@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ai_client import answer, probe_connection, _extract_response, _validate_payload, _facts, AnswerValidationError
+from ai_client import DEFAULT_MODEL, answer, probe_connection, _extract_response, _validate_payload, _facts, AnswerValidationError
 from engine import Project, architecture_checks, tep, load_knowledge
 
 
@@ -77,10 +77,71 @@ class DiagnosticTests(unittest.TestCase):
             _extract_response(response)
         self.assertEqual(caught.exception.code, "RESPONSE_TRUNCATED")
 
+    def test_missing_model_uses_default_once_and_discloses_both_models(self):
+        configured = "gemini-3.12-flash-lite"
+        for is_probe in (False, True):
+            with self.subTest(probe=is_probe):
+                calls = []
+                def generate(key, selected_model, *args):
+                    calls.append((key, selected_model))
+                    if selected_model == configured:
+                        raise FakeProviderError(404)
+                    return "OK" if is_probe else json.dumps({"summary": "Уточните исходные параметры проекта.", "actions": [], "source_ids": []})
+                result = (probe_connection("SECRET_TEST_KEY", configured, generate) if is_probe
+                          else self.run_answer(generate, model=configured))
+                self.assertEqual(calls, [("SECRET_TEST_KEY", configured), ("SECRET_TEST_KEY", DEFAULT_MODEL)])
+                self.assertEqual(result["diagnostic_code"], "OK")
+                self.assertEqual(result["model"], DEFAULT_MODEL)
+                self.assertEqual(result["configured_model"], configured)
+                self.assertEqual(result["provider_attempts"], 2)
+                self.assertIn("404", result["migration_notice"])
+                self.assertIn(result["migration_notice"], result["warnings"])
+                self.assertNotIn("SECRET", json.dumps(result))
+                self.assertTrue(result["ok"] if is_probe else result["mode"] == "gemini")
+
+    def test_auth_and_quota_errors_do_not_switch_models_or_repeat(self):
+        configured = "gemini-3.12-flash-lite"
+        for is_probe in (False, True):
+            for status, expected in ((401, "KEY_REJECTED"), (403, "PERMISSION_DENIED"), (429, "QUOTA_EXCEEDED")):
+                with self.subTest(probe=is_probe, status=status):
+                    calls = []
+                    def fail(key, selected_model, *args):
+                        calls.append(selected_model)
+                        raise FakeProviderError(status)
+                    result = (probe_connection("SECRET_TEST_KEY", configured, fail) if is_probe
+                              else self.run_answer(fail, model=configured))
+                    self.assertEqual(calls, [configured])
+                    self.assertEqual(result["diagnostic_code"], expected)
+                    self.assertEqual(result["model"], configured)
+                    self.assertEqual(result["provider_attempts"], 1)
+                    self.assertFalse(result["migration_notice"])
+            with self.subTest(probe=is_probe, second_attempt="quota"):
+                calls = []
+                def default_rejected(key, selected_model, *args):
+                    calls.append(selected_model)
+                    raise FakeProviderError(404 if selected_model == configured else 429)
+                result = (probe_connection("SECRET_TEST_KEY", configured, default_rejected) if is_probe
+                          else self.run_answer(default_rejected, model=configured))
+                self.assertEqual(calls, [configured, DEFAULT_MODEL])
+                self.assertEqual(result["diagnostic_code"], "QUOTA_EXCEEDED")
+                self.assertEqual(result["model"], DEFAULT_MODEL)
+                self.assertEqual(result["configured_model"], configured)
+                self.assertEqual(result["provider_attempts"], 2)
+            with self.subTest(probe=is_probe, configured_is_default=True):
+                calls = []
+                def default_missing(key, selected_model, *args):
+                    calls.append(selected_model)
+                    raise FakeProviderError(404)
+                result = (probe_connection("SECRET_TEST_KEY", DEFAULT_MODEL, default_missing) if is_probe
+                          else self.run_answer(default_missing, model=DEFAULT_MODEL))
+                self.assertEqual(calls, [DEFAULT_MODEL])
+                self.assertEqual(result["diagnostic_code"], "MODEL_NOT_FOUND")
+                self.assertFalse(result["migration_notice"])
+
     def test_sdk_config_instantiates_without_network(self):
         from google import genai
         from google.genai import types
-        config = types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1, max_delay=2))
+        config = types.HttpOptions(timeout=25000, retry_options=types.HttpRetryOptions(attempts=1))
         with genai.Client(api_key="non-live-test-key", http_options=config) as client:
             self.assertIsNotNone(client.models)
 

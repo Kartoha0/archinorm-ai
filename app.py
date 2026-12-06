@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 import json
+import re
+from hashlib import sha256
 import time
 import pandas as pd
 import streamlit as st
@@ -37,7 +39,13 @@ if "workspace_version" not in st.session_state:
                             history=[], messages=[], completed=[], ai_calls=0, last_ai_call=0.0)
 if "pending_page" in st.session_state:
     st.session_state.page = st.session_state.pop("pending_page")
-key, model = read_configuration(lambda name: st.secrets[name])
+key, configured_model = read_configuration(lambda name: st.secrets[name])
+configuration_marker = sha256((configured_model + "\0" + key).encode()).hexdigest()
+if st.session_state.get("configuration_marker") != configuration_marker:
+    st.session_state.configuration_marker = configuration_marker
+    for cache_key in ("active_model", "model_notice", "last_diagnostics"):
+        st.session_state.pop(cache_key, None)
+model = st.session_state.get("active_model", configured_model)
 cards = load_knowledge()
 p: Project = st.session_state.project
 signature = fingerprint(p)
@@ -83,6 +91,18 @@ def require_result():
 
 def counts(result):
     return {status: sum(c.level == status for c in result["checks"]) for status in ("fail", "pass", "review")}
+
+
+def display_model(value):
+    return value if re.fullmatch(r"(?:models/)?gemini-[a-zA-Z0-9._-]{1,80}", value or "") else "Неверно указано название модели"
+
+
+def remember_model(result):
+    if result.get("ok") or result.get("mode") == "gemini":
+        if result.get("model"):
+            st.session_state.active_model = result["model"]
+    if result.get("migration_notice"):
+        st.session_state.model_notice = result["migration_notice"]
 
 
 def source(source_id):
@@ -147,8 +167,9 @@ def send_question(question, document_text=""):
                         hint="Подождите несколько секунд. Если израсходованы все запросы сеанса, продолжите с расчётами и базой норм.")
     st.session_state.messages = (st.session_state.messages + [{"question": question, "answer": response, "signature": signature}])[-12:]
     st.session_state.latest_ai = response
+    remember_model(response)
     st.session_state.last_diagnostics = {"ok": response["mode"] == "gemini", "diagnostic_code": response.get("diagnostic_code", ""),
-                                         "message": response.get("reason", ""), "hint": response.get("hint", ""), "model": model,
+                                         "message": response.get("reason", ""), "hint": response.get("hint", ""), "model": response.get("model") or display_model(model),
                                          "request_id": response.get("request_id", "")}
     st.session_state.pop("pdf_bytes", None)
     return response
@@ -166,6 +187,8 @@ def show_answer(response):
         with st.expander("Источники ответа"):
             for sid in response["source_ids"]:
                 show_source(sid)
+    for warning in response.get("warnings", []):
+        st.caption(warning)
     if response.get("hint") and response.get("mode") != "gemini":
         st.caption(response["hint"])
 
@@ -381,7 +404,7 @@ elif page == "ИИ-помощник":
     result = require_result()
     with st.expander("Подключение ИИ и диагностика", expanded=bool(probe and not probe.get("ok"))):
         a, b = st.columns([.7, .3])
-        a.write(f"**Модель:** {model}")
+        a.write(f"**Модель:** {display_model(model)}")
         a.caption("Ключ берётся из настроек владельца сайта. Посетителю вводить его не нужно.")
         if b.button("Проверить подключение", width="stretch"):
             if key and (st.session_state.ai_calls >= 30 or time.monotonic()-st.session_state.last_ai_call < 3):
@@ -389,6 +412,7 @@ elif page == "ИИ-помощник":
             else:
                 with st.spinner("Проверяем доступность модели…"):
                     st.session_state.last_diagnostics = probe_connection(key, model)
+                    remember_model(st.session_state.last_diagnostics)
                 if key:
                     st.session_state.ai_calls += 1
                     st.session_state.last_ai_call = time.monotonic()
@@ -402,6 +426,8 @@ elif page == "ИИ-помощник":
             st.info("В этой установке API-ключ пока не настроен. Расчёты и справка по базе доступны.")
         st.caption("Для владельца сайта: Streamlit Cloud → Manage app → Settings → Secrets. Задайте GEMINI_API_KEY и GEMINI_MODEL, сохраните и повторите проверку.")
         st.caption("Ключ хранится только в Secrets. Не публикуйте его в репозитории и не включайте в скриншоты.")
+    if st.session_state.get("model_notice"):
+        st.info(st.session_state.model_notice)
     st.caption("При запросе к Gemini параметры проекта и вопрос передаются Google. Условия обработки зависят от тарифа API. Загруженный документ передаётся только после отдельного выбора ниже.")
     quick = st.selectbox("Начать с вопроса", ["Что исправить в проекте в первую очередь?", "Что означает ТЭП и как считать озеленение?", "Почему требуется уточнить сейсмичность?", "Какая ширина коридора нужна в моём проекте?", "Как рассчитывается число машино-мест?"])
     if st.button("Разобрать выбранный вопрос", type="primary"):

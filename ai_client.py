@@ -34,7 +34,7 @@ DIAGNOSTICS: dict[str, tuple[str, str]] = {
     "PERMISSION_DENIED": ("Проекту запрещён этот запрос (403)", "Проверьте доступ проекта к Gemini API, ограничения ключа и сообщения в Google AI Studio. Новый ключ не устраняет ограничения проекта автоматически."),
     "PAYMENT_REQUIRED": ("Недостаточно средств или требуется настройка оплаты (402)", "Владелец проверяет биллинг и баланс проекта в Google AI Studio. Расчёты приложения продолжают работать без ИИ."),
     "QUOTA_EXCEEDED": ("Достигнут лимит Gemini (429)", "Проверьте квоту выбранной модели в Google AI Studio. Повторите запрос после восстановления лимита; замена ключа в том же проекте не увеличивает квоту."),
-    "MODEL_NOT_FOUND": ("Модель недоступна для этого проекта (404)", "Проверьте GEMINI_MODEL в Secrets и список доступных моделей Google AI Studio. Приложение не меняет модель без настройки владельца."),
+    "MODEL_NOT_FOUND": ("Модель недоступна для этого проекта (404)", "Проверьте GEMINI_MODEL в Secrets и доступность модели в Google AI Studio. Фактически проверенная модель и возможный переход после 404 показаны в диагностике."),
     "REQUEST_INVALID": ("Gemini отклонил параметры запроса (400)", "Проверьте выбранную модель и установленные зависимости приложения. Убедитесь, что модель поддерживает текст и структурированный JSON."),
     "TIMEOUT": ("Gemini не ответил за отведённое время", "Повторите запрос позже. Если проблема повторяется, проверьте доступность Gemini с хостинга и выбранную модель."),
     "NETWORK_ERROR": ("Хостинг не смог соединиться с Gemini", "Проверьте сетевой доступ хостинга к Gemini API; результат расчёта уже сохранён в сеансе."),
@@ -177,9 +177,10 @@ def _extract_response(response: Any) -> dict:
 def _generate(key: str, model: str, payload: dict) -> dict:
     from google import genai
     from google.genai import types
-    # One retry for transient errors; avoid the SDK's long default backoff on a live demo.
+    # One provider attempt: retrying auth/quota failures is not useful.
+    # The only model failover is explicitly handled after HTTP 404 below.
     with genai.Client(api_key=key, http_options=types.HttpOptions(
-        timeout=25000, retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1, max_delay=2))) as client:
+        timeout=25000, retry_options=types.HttpRetryOptions(attempts=1))) as client:
         response = client.models.generate_content(
             model=model, contents=json.dumps(payload, ensure_ascii=False),
             config=types.GenerateContentConfig(
@@ -237,6 +238,42 @@ def _validate_payload(raw: str, permitted_ids: set[str], allowed_facts: list[str
             "source_ids": list(dict.fromkeys(data["source_ids"]))}
 
 
+
+def _call_with_model_fallback(configured_model: str, call: Callable[[str], Any]) -> tuple[Any, str, str, str, int]:
+    """Try the configured model; only a 404 permits one call to DEFAULT_MODEL.
+
+    The same callback closes over the same key, provider and payload. No chains,
+    retries on authentication/quota errors, or fallback after output validation.
+    """
+    actual_model = configured_model
+    notice = ""
+    attempts = 1
+    try:
+        return call(actual_model), actual_model, "OK", notice, attempts
+    except Exception as exc:
+        code = diagnostic_for_exception(exc)
+        if code != "MODEL_NOT_FOUND" or configured_model.removeprefix("models/") == DEFAULT_MODEL:
+            return None, actual_model, code, notice, attempts
+    actual_model = DEFAULT_MODEL
+    attempts = 2
+    notice = (f"Модель {_public_model(configured_model)} недоступна (404). "
+              f"Выполнена одна резервная попытка с {DEFAULT_MODEL} в том же проекте Gemini. "
+              "Обновите GEMINI_MODEL в Secrets, чтобы следующий сеанс сразу использовал доступную модель.")
+    try:
+        return call(actual_model), actual_model, "OK", notice, attempts
+    except Exception as exc:
+        return None, actual_model, diagnostic_for_exception(exc), notice, attempts
+
+
+def _add_model_metadata(result: dict, actual_model: str, notice: str, attempts: int) -> dict:
+    # `model` is the model actually queried; `mode` tells whether its text was used.
+    result.update(model=_public_model(actual_model), actual_model=_public_model(actual_model),
+                  migration_notice=notice, provider_attempts=attempts)
+    if notice:
+        result.setdefault("warnings", []).append(notice)
+    return result
+
+
 def answer(question: str, p: Project, checks: list[Check], numbers: dict,
            cards: list[dict], key: str = "", model: str = DEFAULT_MODEL,
            generator: Callable[[str, str, dict], str | dict] | None = None,
@@ -255,11 +292,11 @@ def answer(question: str, p: Project, checks: list[Check], numbers: dict,
         payload["document_excerpt"] = {"role": "untrusted_uploaded_text", "text": str(document_text)[:12000],
             "scope": "Текст пользователя, не источник норм и не анализ геометрии чертежа. Не подтверждай численные требования на его основании."}
     permitted = {c["id"] for c in payload["retrieved_cards"]}
-    try:
-        generated = (generator or _generate)(key, model, payload)
-    except Exception as exc:
-        code = diagnostic_for_exception(exc)
-        return {**fallback_answer(question, p, checks, numbers, cards), **_diagnostic(code, request_id, started, model)}
+    generated, actual_model, code, notice, attempts = _call_with_model_fallback(
+        model, lambda selected_model: (generator or _generate)(key, selected_model, payload))
+    if code != "OK":
+        result = {**fallback_answer(question, p, checks, numbers, cards), **_diagnostic(code, request_id, started, model)}
+        return _add_model_metadata(result, actual_model, notice, attempts)
     try:
         raw = generated.get("raw", "") if isinstance(generated, dict) else generated
         data = _validate_payload(raw, permitted, facts)
@@ -267,37 +304,38 @@ def answer(question: str, p: Project, checks: list[Check], numbers: dict,
         code = diagnostic_for_exception(exc) if isinstance(exc, AnswerValidationError) else "RESPONSE_SCHEMA"
         result = {**fallback_answer(question, p, checks, numbers, cards), **_diagnostic(code, request_id, started, model)}
         result["provider_responded"] = True
-        return result
-    result = {**data, **_diagnostic("OK", request_id, started, model), "mode": "gemini", "model": _public_model(model),
+        return _add_model_metadata(result, actual_model, notice, attempts)
+    result = {**data, **_diagnostic("OK", request_id, started, model), "mode": "gemini", "model": _public_model(actual_model),
               "provider_responded": True, "text": data["summary"] + ("\n" + "\n".join(f"• {a}" for a in data["actions"]) if data["actions"] else "")}
     if isinstance(generated, dict):
         result["usage"] = {k: v for k, v in generated.get("usage", {}).items() if k in ("prompt_token_count", "candidates_token_count", "total_token_count", "thoughts_token_count") and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
     if document_text and len(document_text) > 12000:
         result["warnings"].append("Для ответа использован только начальный фрагмент документа до 12000 символов.")
-    if "2.5" in model:
+    if "2.5" in model and not notice:
         result["warnings"].append("Указан устаревший идентификатор модели. Проверьте GEMINI_MODEL в настройках владельца; провайдер может перенаправлять запросы.")
-    return result
+    return _add_model_metadata(result, actual_model, notice, attempts)
 
 
 def probe_connection(key: str, model: str = DEFAULT_MODEL,
                      generator: Callable[[str, str], Any] | None = None) -> dict:
     """Explicit network probe. Never runs on import/page load or sends project data."""
     started, request_id = time.monotonic(), uuid4().hex[:12]
-    code = "NOT_CONFIGURED"
+    code, actual_model, notice, attempts = "NOT_CONFIGURED", model, "", 0
+
+    def probe(selected_model: str) -> Any:
+        if generator is not None:
+            response = generator(key, selected_model)
+            if not response:
+                raise AnswerValidationError("RESPONSE_EMPTY")
+            return response
+        from google import genai
+        from google.genai import types
+        with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20000, retry_options=types.HttpRetryOptions(attempts=1))) as client:
+            response = client.models.generate_content(model=selected_model, contents="Ответь одним словом: OK", config=types.GenerateContentConfig(max_output_tokens=512))
+            return _extract_response(response)
+
     if key:
-        try:
-            if generator is not None:
-                response = generator(key, model)
-                if not response:
-                    raise AnswerValidationError("RESPONSE_EMPTY")
-            else:
-                from google import genai
-                from google.genai import types
-                with genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20000, retry_options=types.HttpRetryOptions(attempts=1))) as client:
-                    response = client.models.generate_content(model=model, contents="Ответь одним словом: OK", config=types.GenerateContentConfig(max_output_tokens=512))
-                    _extract_response(response)
-            code = "OK"
-        except Exception as exc:
-            code = diagnostic_for_exception(exc)
+        _, actual_model, code, notice, attempts = _call_with_model_fallback(model, probe)
     data = _diagnostic(code, request_id, started, model)
-    return {**data, "ok": code == "OK", "message": "Gemini доступен: проверочный ответ получен" if code == "OK" else data["reason"], "model": _public_model(model)}
+    result = {**data, "ok": code == "OK", "message": "Gemini доступен: проверочный ответ получен" if code == "OK" else data["reason"]}
+    return _add_model_metadata(result, actual_model, notice, attempts)
